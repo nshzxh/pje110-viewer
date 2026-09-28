@@ -106,6 +106,10 @@ html,body{height:100%;background:var(--bg);color:var(--txt);
 #hist input[type=date]{background:var(--alt);border:1px solid var(--line);color:var(--txt);
   border-radius:5px;padding:3px 6px;font-size:11px;width:calc(50% - 6px)}
 #hist .meta{margin-top:6px;color:var(--sub);font-size:11px}
+#hist .opt{display:flex;align-items:center;gap:6px;margin-top:8px;
+  font-size:12px;color:var(--sub);cursor:pointer}
+#hist .opt input{width:auto;flex:none;margin:0}
+#todaySum{margin-top:6px;font-size:11px;color:var(--sub)}
 #hist .meta b{color:var(--txt);font-weight:500}
 #hist .bar{margin-top:6px;display:flex;align-items:center;gap:8px}
 #hist .bar input[type=range]{flex:1;accent-color:var(--accent)}
@@ -159,6 +163,7 @@ html,body{height:100%;background:var(--bg);color:var(--txt);
     <b>状态</b><span id="vStatus">—</span>
     <b>更新</b><span id="vUpdated">—</span>
   </div>
+  <div id="todaySum"></div>
   <div id="cfg">
     <label>轮询间隔 <input id="pollMs" type="number" min="3000" value="10000"> 毫秒</label>
     <label>地图样式 <select id="mapStyle">
@@ -187,6 +192,7 @@ html,body{height:100%;background:var(--bg);color:var(--txt);
         <button id="histQuery" class="go">查询</button>
         <button id="histClear" class="dn">清空全部历史</button>
       </div>
+      <label class="opt"><input type="checkbox" id="histShowStay"> 显示停留点（心跳）</label>
       <div class="meta" id="histMeta">未查询</div>
       <div class="meta" id="histSum"></div>
       <div id="histStays"></div>
@@ -542,6 +548,38 @@ function fillPanel(d) {
   document.getElementById("vStatus").textContent =
     d.online ? (p.status || "online") : "离线";
   document.getElementById("vUpdated").textContent = fmtTime(Date.now());
+  renderTodaySum(d.key);
+}
+
+/* ---------------- 今日汇总（实时面板）：移动距离 / 停留次数 ----------------
+ * 数据源为本地 IndexedDB（syncCloudHistory 已落库）。实时面板每 10s 刷新一次，
+ * 不宜每次都查库，故按设备缓存并按 60s 节流重算。 */
+var todaySumCache = { key: "", ts: 0, text: "" };
+
+function renderTodaySum(key) {
+  var el = document.getElementById("todaySum");
+  if (!el) return;
+  if (!key) { el.textContent = ""; return; }
+  if (key !== todaySumCache.key) todaySumCache = { key: key, ts: 0, text: "" };
+  el.textContent = todaySumCache.text || "今日汇总统计中…";
+  if (Date.now() - todaySumCache.ts < 60000) return;
+  todaySumCache.ts = Date.now();
+  var start = new Date();
+  start.setHours(0, 0, 0, 0);
+  queryPoints(key, start.getTime(), Date.now()).then(function (pts) {
+    // 与历史汇总同口径：剔除停留心跳、跳过到达/心跳起始的停留段
+    var view = pts.filter(function (p) { return (p.t || "m") !== "s"; });
+    var total = 0, stays = 0;
+    for (var i = 1; i < view.length; i++) {
+      var prev = view[i - 1], cur = view[i];
+      if ((+cur.ts - +prev.ts) <= GAP_MS && !NO_GAP[prev.t || "m"]) {
+        total += distBetween(+prev.lat, +prev.lon, +cur.lat, +cur.lon);
+      }
+    }
+    for (var j = 0; j < view.length; j++) if (view[j].t === "a") stays++;
+    todaySumCache.text = "今日 移动 " + (total / 1000).toFixed(2) + " km · 停留 " + stays + " 次";
+    if (selKey === key) el.textContent = todaySumCache.text;
+  }).catch(function () { todaySumCache.text = ""; });
 }
 
 function updateStatusLine() {
@@ -774,6 +812,8 @@ var histOverlays = [];           // 停留叠加层（圆圈+标签）
 var histPlayIdx = 0;
 var histPlayTimer = null;
 var GAP_MS = 15 * 60 * 1000;     // 记录间隔超此值视为数据缺失（关机/离线）
+/* 到达/停留心跳之后不算数据缺失：停留期间本就只有 30 分钟一条的心跳 */
+var NO_GAP = { a: 1, s: 1 };
 
 function histInit() {
   // 折叠头部
@@ -793,6 +833,10 @@ function histInit() {
   });
   document.getElementById("histQuery").addEventListener("click", queryHistory);
   document.getElementById("histClear").addEventListener("click", clearHistory);
+  // 切换"显示停留点"后，若正在看历史则按新口径重查
+  document.getElementById("histShowStay").addEventListener("change", function () {
+    if (histMode && selKey) queryHistory();
+  });
   document.getElementById("histLive").addEventListener("click", exitHistMode);
   document.getElementById("histGpx").addEventListener("click", function () { exportHist("gpx"); });
   document.getElementById("histCsv").addEventListener("click", function () { exportHist("csv"); });
@@ -840,8 +884,10 @@ async function queryHistory() {
   setHistMeta("查询中…");
   await openDB();
   var all = await queryPoints(selKey, fromTs, toTs);
-  // 剔除停留心跳（t=s）：仅保留移动/到达/离开三类有效记录
-  histPoints = all.filter(function (p) { return (p.t || "m") !== "s"; });
+  // 默认剔除停留心跳（t=s）只留移动/到达/离开；勾选"显示停留点"后一并展示
+  histPoints = document.getElementById("histShowStay").checked
+    ? all.slice()
+    : all.filter(function (p) { return (p.t || "m") !== "s"; });
   drawHistTrail();
   setHistMeta("设备 <b>" + esc(devices[selKey].name) + "</b> · 有效记录 <b>" +
     histPoints.length + "</b> 条" +
@@ -917,12 +963,12 @@ function drawHistTrail() {
   if (!histPoints.length) { histTrail.setPath([]); histGapTrail.setPath([]); return; }
   var path = histPoints.map(function (p) { return [+p.lon, +p.lat]; });
   histTrail.setPath(path);
-  // 数据缺失段（间隔 ≥15min 且不是"到达→离开"的停留段）：灰色虚线
+  // 数据缺失段（间隔 ≥15min，且上一点不是"到达/停留心跳"）：灰色虚线
   var gaps = [];
   for (var i = 1; i < histPoints.length; i++) {
     var prev = histPoints[i - 1], cur = histPoints[i];
     var dt = +cur.ts - +prev.ts;
-    if (dt >= GAP_MS && (prev.t || "m") !== "a") {
+    if (dt >= GAP_MS && !NO_GAP[prev.t || "m"]) {
       gaps.push([+prev.lon, +prev.lat], [+cur.lon, +cur.lat]);
     }
   }
@@ -1098,10 +1144,10 @@ function buildSummary() {
   for (var i = 1; i < histPoints.length; i++) {
     var prev = histPoints[i - 1], cur = histPoints[i];
     var dt = +cur.ts - +prev.ts;
-    if (dt <= GAP_MS && (prev.t || "m") !== "a") {
+    if (dt <= GAP_MS && !NO_GAP[prev.t || "m"]) {
       total += distBetween(+prev.lat, +prev.lon, +cur.lat, +cur.lon);
     }
-    // 停留段（到达→离开）与缺失段不计入移动距离
+    // 停留段（到达/心跳→离开）与缺失段不计入移动距离
   }
   var span = fmtTime(+histPoints[0].ts).slice(11) + " – " +
     fmtTime(+histPoints[histPoints.length - 1].ts).slice(11);
