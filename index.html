@@ -33,6 +33,10 @@ html,body{height:100%;background:var(--bg);color:var(--txt);
 #panel.folded #panelBody{display:none}
 #panel.folded{width:auto;padding:8px 12px}
 #status{font-size:12px;color:var(--sub);margin:2px 0 8px}
+#overlapTip{display:none;margin:2px 0 6px;padding:5px 8px;border-radius:6px;
+  background:rgba(248,81,73,.12);border:1px solid var(--danger);
+  color:#ff8a82;font-size:11px;line-height:1.5}
+#overlapTip.show{display:block}
 .kv{display:grid;grid-template-columns:64px 1fr;gap:4px 8px;font-size:12px;margin-top:6px}
 .kv b{color:var(--sub);font-weight:400}
 .kv span{font-family:ui-monospace,Consolas,monospace;color:var(--txt);word-break:break-all}
@@ -63,6 +67,9 @@ html,body{height:100%;background:var(--bg);color:var(--txt);
   margin-bottom:5px;white-space:nowrap;user-select:none;-webkit-user-select:none;
   cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.5)}
 .pin .tag.sel{border-color:var(--ok);box-shadow:0 0 10px rgba(63,185,80,.6)}
+.pin .tag.ov{border-color:var(--danger);box-shadow:0 2px 10px rgba(248,81,73,.5)}
+.pin .ovbadge{margin-left:4px;padding:0 5px;background:var(--danger);color:#fff;
+  border-radius:8px;font-size:10px;line-height:16px;flex:none}
 .pin .av{width:22px;height:22px;border-radius:50%;background:var(--alt);
   display:flex;align-items:center;justify-content:center;font-size:15px;overflow:hidden;flex:none}
 .pin .av img{width:100%;height:100%;object-fit:cover;border-radius:50%}
@@ -153,6 +160,7 @@ html,body{height:100%;background:var(--bg);color:var(--txt);
     <span class="fold" id="btnFold">收起</span></h1>
   <div id="panelBody">
   <div id="status">未连接</div>
+  <div id="overlapTip"></div>
   <div class="kv">
     <b>经度</b><span id="vLon">—</span>
     <b>纬度</b><span id="vLat">—</span>
@@ -235,7 +243,8 @@ html,body{height:100%;background:var(--bg);color:var(--txt);
  * 使用前请修改下方 CONFIG：
  *   1) AMAP_KEY / AMAP_SECURITY_CODE —— 高德开放平台 Web 端 JS API 2.0
  *      （Key 免费申请；安全密钥见 docs/02 教程）
- *   2) GIST_RAW_URL —— 公开 Gist 的 position Raw 直链；
+ *   2) GIST_RAW_URL —— 私密(Secret) Gist 的 position Raw 直链（私密 Gist 直链
+ *      同样免鉴权可读，但不会被 GitHub 搜索收录；请勿使用公开 Gist 暴露实时位置）；
  *      多设备用 | 连接（每台设备一条 position_<标识>.json）
  *   3) GIST_API_URL —— 兜底：GitHub API（gistId 部分）
  *   4) PASSWORD_HASH —— sha256(密码)，留空则关闭密码锁
@@ -248,6 +257,7 @@ var CONFIG = {
   GIST_API_URL: "https://api.github.com/gists/1de7f80daeee6b5c5885409654f2369d",
   POLL_MS: 10000,                  // 默认轮询间隔
   OFFLINE_AFTER_S: 600,            // 超时判离线（孩子端静止 5 分钟心跳，容忍 2 个周期）
+  OVERLAP_M: 100,                  // 两台设备相距小于此值视为位置重合，给出 UI 提示
   PASSWORD_HASH: "1e4e3e5261e01887e5b743cdd1fa4e660853cb1c3378083f6cbffa2cf854f7a8"
 };
 
@@ -376,11 +386,17 @@ function ensureMarker(d) {
   map.add(d.trail);
 }
 
-/* 定位点 HTML：上方头像+名称标签（长按编辑），下方圆点；选中设备标签变绿框 */
+/* 定位点 HTML：上方头像+名称标签（长按编辑），下方圆点；选中设备标签变绿框。
+ * 位置重合时：标签加红框+「重合」角标，并按组内序号垂直错开，避免两台完全叠住看不见。 */
 function pinHtml(d) {
-  return '<div class="pin"><div class="tag' + (d.key === selKey ? " sel" : "") +
-    '" data-dev="' + d.key + '">' +
-    avatarHtml(d.avatar) + '<span class="nm">' + esc(d.name) + '</span></div>' +
+  var ovCls = d.ovGroup && d.ovGroup.n > 1 ? " ov" : "";
+  var ovBadge = d.ovGroup && d.ovGroup.n > 1
+    ? '<span class="ovbadge">重合×' + d.ovGroup.n + '</span>' : "";
+  // 同组设备标签上下错开（第0台原位，第1台上移 34px，第2台上移 68px…）
+  var lift = d.ovGroup && d.ovGroup.n > 1 ? "translateY(-" + (d.ovGroup.i * 34) + "px) " : "";
+  return '<div class="pin"><div class="tag' + (d.key === selKey ? " sel" : "") + ovCls +
+    '" style="' + lift + '" data-dev="' + d.key + '">' +
+    avatarHtml(d.avatar) + '<span class="nm">' + esc(d.name) + '</span>' + ovBadge + '</div>' +
     '<div class="pt"></div></div>';
 }
 function esc(s) {
@@ -394,16 +410,25 @@ function refreshMarker(d) {
   if (d.marker) d.marker.setContent(pinHtml(d));
 }
 
-/* ---------------- 数据轮询（逐设备直链 → 失败走 API 兜底） ---------------- */
+/* ---------------- 数据轮询（逐设备直链 → 失败走 API 兜底） ----------------
+ * 注意：gist.githubusercontent.com 的边缘 CDN 对 raw 响应有 ~5min 缓存，
+ * fetch 的 cache:"no-store" 只能绕过浏览器 HTTP 缓存、绕不过 CDN；
+ * 故给直链追加 ?_=时间戳 改变缓存键强制回源，否则 10s 轮询看到的
+ * 常是 5 分钟前的陈旧点位（"实时位置"变"5 分钟前位置"）。 */
 var timer = null;
 var histSyncTimer = null;
+
+function bust(url) {
+  return url + (url.indexOf("?") >= 0 ? "&" : "?") + "_=" + Date.now();
+}
 
 function startPolling() {
   if (timer) clearInterval(timer);
   if (histSyncTimer) clearInterval(histSyncTimer);
   fetchAll();
   timer = setInterval(fetchAll, Math.max(3000, +document.getElementById("pollMs").value || CONFIG.POLL_MS));
-  // 云端历史同步：启动拉一次 + 每 10 分钟刷新（原始 raw 有 ~5min CDN 缓存，更高频无意义）
+  // 云端历史同步：启动拉一次 + 每 10 分钟刷新（历史文件随每次上报整体覆盖，
+  // 静止时 30min 才有一条心跳，更高频拉取无意义且徒增 GitHub 负载）
   syncCloudHistory();
   histSyncTimer = setInterval(syncCloudHistory, 10 * 60 * 1000);
 }
@@ -418,7 +443,7 @@ function histUrlOf(url) {
 
 function syncCloudHistory() {
   rawUrls().forEach(function (u, i) {
-    fetch(histUrlOf(u), { cache: "no-store" })
+    fetch(bust(histUrlOf(u)), { cache: "no-store" })
       .then(function (r) { if (!r.ok) throw new Error("hist " + r.status); return r.json(); })
       .then(function (arr) {
         if (!Array.isArray(arr) || !arr.length) return;
@@ -452,7 +477,7 @@ function fetchAll() {
 }
 
 function fetchOne(url, idx) {
-  fetch(url, { cache: "no-store" })
+  fetch(bust(url), { cache: "no-store" })
     .then(function (r) {
       if (!r.ok) throw new Error("raw " + r.status);
       return r.json();
@@ -582,15 +607,77 @@ function renderTodaySum(key) {
   }).catch(function () { todaySumCache.text = ""; });
 }
 
+/* 位置重合检测：在线设备两两距离 < OVERLAP_M 视为"在一起"。
+ * 给每台设备打 ovGroup={n:组内台数, i:组内序号(按key排序)}，用于标签错开与角标。
+ * 返回可读描述数组（每组一条），供状态栏/提示条展示；历史回放模式跳过。 */
+function detectOverlap() {
+  var all = Object.keys(devices).map(function (k) { return devices[k]; });
+  var desc = [];
+  all.forEach(function (d) { d.ovGroup = null; });
+  if (histMode) return desc;
+
+  var online = all.filter(function (d) {
+    return d.online && d.last && isFinite(+d.last.lat) && isFinite(+d.last.lon);
+  });
+  // 并查集：距离近的并入同组
+  var parent = {};
+  online.forEach(function (d) { parent[d.key] = d.key; });
+  function find(x) { while (parent[x] !== x) x = parent[x] = parent[parent[x]]; return x; }
+  function union(a, b) { var ra = find(a), rb = find(b); if (ra !== rb) parent[ra] = rb; }
+  for (var i = 0; i < online.length; i++) {
+    for (var j = i + 1; j < online.length; j++) {
+      var a = online[i], b = online[j];
+      if (distBetween(+a.last.lat, +a.last.lon, +b.last.lat, +b.last.lon) < CONFIG.OVERLAP_M)
+        union(a.key, b.key);
+    }
+  }
+  var groups = {};
+  online.forEach(function (d) {
+    var r = find(d.key);
+    (groups[r] = groups[r] || []).push(d);
+  });
+  Object.keys(groups).forEach(function (r) {
+    var g = groups[r];
+    if (g.length < 2) return;
+    g.sort(function (x, y) { return x.key < y.key ? -1 : 1; });  // 固定顺序 → 错开位置稳定
+    g.forEach(function (d, idx) { d.ovGroup = { n: g.length, i: idx }; });
+    // 算组内最大两两距离，提示里展示"相距约 XXm"
+    var maxD = 0;
+    for (var x = 0; x < g.length; x++) for (var y = x + 1; y < g.length; y++)
+      maxD = Math.max(maxD, distBetween(+g[x].last.lat, +g[x].last.lon,
+                                        +g[y].last.lat, +g[y].last.lon));
+    desc.push(g.map(function (d) { return d.name; }).join("、") +
+      " 位置重合（相距约 " + Math.round(maxD) + "m）");
+  });
+  return desc;
+}
+
 function updateStatusLine() {
   var all = Object.keys(devices).map(function (k) { return devices[k]; });
   var onCnt = all.filter(function (d) { return d.online; }).length;
   var parts = all.map(function (d) {
     return d.name + (d.online ? "✓" : "✗");
   });
+  var ov = detectOverlap();
+  // 重合状态变化 → 刷新所有 marker 标签（红框/角标/错开）
+  var sig = ov.join("|");
+  if (sig !== lastOvSig) {
+    lastOvSig = sig;
+    for (var k in devices) refreshMarker(devices[k]);
+  }
+  var tip = document.getElementById("overlapTip");
+  if (tip) {
+    if (ov.length) {
+      tip.textContent = "⚠ " + ov.join("；") + "。地图标签已错开+红框标记，点标签可单独查看";
+      tip.classList.add("show");
+    } else {
+      tip.classList.remove("show");
+    }
+  }
   setStatusText("在线 " + onCnt + "/" + all.length + " · " + parts.join(" / ") +
     " · 点地图标签可切换/长按改头像");
 }
+var lastOvSig = "";
 
 function markOffline(url, idx, msg) {
   // 找到该直链对应设备并标记离线（未建立设备的忽略）
