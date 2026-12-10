@@ -140,6 +140,23 @@ html,body{height:100%;background:var(--bg);color:var(--txt);
   padding:1px 7px;font-size:11px;color:var(--txt);white-space:nowrap;
   box-shadow:0 2px 8px rgba(0,0,0,.5);transform:translateY(-4px)}
 .gapSeg{stroke-color:#8B949E}
+
+/* ---------------- 配置弹窗（首次打开 / 面板「配置」按钮） ---------------- */
+#cfgBox{position:fixed;inset:0;z-index:3000;background:rgba(6,9,13,.85);
+  display:flex;align-items:center;justify-content:center}
+#cfgBox .box{background:var(--surface);border:1px solid var(--line);border-radius:12px;
+  padding:16px;width:340px;max-width:calc(100vw - 32px);font-size:12px}
+#cfgBox h3{font-size:15px;margin-bottom:2px}
+#cfgBox .sub{font-size:11px;color:var(--sub);line-height:1.5}
+#cfgBox .lbl{font-size:12px;color:var(--sub);margin:10px 0 4px}
+#cfgBox input,#cfgBox textarea{background:var(--alt);border:1px solid var(--line);color:var(--txt);
+  border-radius:6px;padding:8px 10px;width:100%;font-size:13px;font-family:inherit;resize:vertical}
+#cfgBox .row{display:flex;gap:10px;margin-top:14px}
+#cfgBox .row button{flex:1;border:0;border-radius:8px;padding:9px 0;font-size:13px;cursor:pointer}
+#cfgBox .ok{background:var(--accent);color:#04101f}
+#cfgBox .cancel{background:var(--alt);color:var(--txt);border:1px solid var(--line)}
+#cfgBox .err{color:var(--danger);font-size:12px;margin-top:8px;min-height:16px}
+#cfg button.sec{background:var(--alt);color:var(--txt);border:1px solid var(--line)}
 </style>
 </head>
 <body>
@@ -179,6 +196,7 @@ html,body{height:100%;background:var(--bg);color:var(--txt);
       <option value="dark" selected>深色（高德）</option>
     </select></label>
     <button id="btnApply">应用设置</button>
+    <button id="btnCfg" class="sec">配置（直链 / 密码）</button>
   </div>
 
   <!-- 历史轨迹（IndexedDB 落库 + 日期选择 + 播放） -->
@@ -237,45 +255,101 @@ html,body{height:100%;background:var(--bg);color:var(--txt);
   </div>
 </div>
 
+<!-- 配置弹窗：首次打开（未注入直链）或点面板「配置」时出现 -->
+<div id="cfgBox" class="hide">
+  <div class="box">
+    <h3>查看端配置</h3>
+    <div class="sub">配置只保存在本机浏览器（localStorage），不会写进页面源码。</div>
+    <div class="lbl">Gist Raw 直链（多设备每行一条）</div>
+    <textarea id="cfgRaw" rows="3" placeholder="https://gist.githubusercontent.com/…/raw/position_1.json&#10;https://gist.githubusercontent.com/…/raw/position_2.json"></textarea>
+    <div class="lbl">高德 Web 端 JS API Key</div>
+    <input id="cfgKey" placeholder="32 位 Key（APP 注入时可留空）">
+    <div class="lbl">高德安全密钥 jscode</div>
+    <input id="cfgSec" placeholder="安全密钥（与 Key 配对）">
+    <div class="lbl">GitHub API 兜底（选填）</div>
+    <input id="cfgApi" placeholder="https://api.github.com/gists/&lt;id&gt;">
+    <div class="lbl">访问密码（选填；留空保持现状）</div>
+    <input id="cfgPw" type="password" autocomplete="new-password" placeholder="输入明文密码，保存时自动转 sha256">
+    <div class="err" id="cfgErr"></div>
+    <div class="row">
+      <button class="cancel" id="cfgCancel">取消</button>
+      <button class="ok" id="cfgSave">保存并刷新</button>
+    </div>
+  </div>
+</div>
+
 <script>
 /* ============================================================
  * PJE110 位置查看端（纯静态单文件，零服务器 · 高德地图版 · 多设备）
- * 使用前请修改下方 CONFIG：
- *   1) AMAP_KEY / AMAP_SECURITY_CODE —— 高德开放平台 Web 端 JS API 2.0
- *      （Key 免费申请；安全密钥见 docs/02 教程）
- *   2) GIST_RAW_URL —— 私密(Secret) Gist 的 position Raw 直链（私密 Gist 直链
- *      同样免鉴权可读，但不会被 GitHub 搜索收录；请勿使用公开 Gist 暴露实时位置）；
- *      多设备用 | 连接（每台设备一条 position_<标识>.json）
- *   3) GIST_API_URL —— 兜底：GitHub API（gistId 部分）
- *   4) PASSWORD_HASH —— sha256(密码)，留空则关闭密码锁
- *      默认密码 215331，其哈希已预置
+ *
+ * 配置来源（优先级 高 → 低）：
+ *   1) URL 参数（parent_viewer_app 注入：amap_key / amap_sec / gist_raw /
+ *      gist_api / pw_hash / poll）
+ *   2) localStorage（浏览器首次打开的配置弹窗保存，键 opsec_cfg）
+ *   3) 下方 CONFIG 默认值——刻意留空
+ *
+ * 安全约定：本页部署在公开的 GitHub Pages 上，源码任何人可见，
+ * 因此私密 Gist 直链、密码哈希一律不进源码，只存在家长端 APP 的
+ * SharedPreferences 或本机浏览器 localStorage / sessionStorage 里。
  * ============================================================ */
 var CONFIG = {
-  AMAP_KEY: "",                    // 高德 Web 端 JS API Key
+  AMAP_KEY: "",                    // 高德 Web 端 JS API Key（APP 注入）
   AMAP_SECURITY_CODE: "",          // 高德安全密钥（jscode）
-  GIST_RAW_URL: "https://gist.githubusercontent.com/nshzxh/1de7f80daeee6b5c5885409654f2369d/raw/position_1.json",
-  GIST_API_URL: "https://api.github.com/gists/1de7f80daeee6b5c5885409654f2369d",
+  GIST_RAW_URL: "",                // 多设备用 | 连接；留空则弹出配置框
+  GIST_API_URL: "",                // 兜底 GitHub API（可选）
   POLL_MS: 10000,                  // 默认轮询间隔
   OFFLINE_AFTER_S: 600,            // 超时判离线（孩子端静止 5 分钟心跳，容忍 2 个周期）
   OVERLAP_M: 100,                  // 两台设备相距小于此值视为位置重合，给出 UI 提示
-  PASSWORD_HASH: "1e4e3e5261e01887e5b743cdd1fa4e660853cb1c3378083f6cbffa2cf854f7a8"
+  PASSWORD_HASH: ""                // 空 = 无密码锁；由 APP 注入或本机配置弹窗设置
 };
 
-/* ---------------- URL 参数覆盖（供 parent_viewer_app 注入配置） ----------------
- * 用法：?amap_key=xxx&amap_sec=xxx&gist_raw=xxx&gist_api=xxx&pw_hash=xxx&poll=5000
- * gist_raw 支持多条直链，用 | 连接（多设备）。
- * 任意参数缺省则沿用上方默认值。 */
+/* 直链输入兼容：换行 / | / 逗号 / 空格分隔，统一归一为 | 连接的字符串 */
+function splitUrls(s) {
+  return String(s || "").split(/[\r\n|,]+/).map(function (x) { return x.trim(); })
+    .filter(function (x) { return x.length > 0; });
+}
+
+function saveCfg(obj) {
+  try { localStorage.setItem("opsec_cfg", JSON.stringify(obj)); } catch (e) {}
+}
+
+function loadCfg() {
+  try { return JSON.parse(localStorage.getItem("opsec_cfg") || "{}") || {}; } catch (e) { return {}; }
+}
+
+/* ---------------- 配置合并：URL 参数 > 本机存储 > 默认值 ----------------
+ * 注意 pw_hash 只允许「设置/覆盖」，永远不允许用空值关锁，
+ * 否则任何人给链接加个 ?pw_hash= 就能绕过密码（旧版本的洞）。 */
 (function () {
   var q = new URLSearchParams(location.search);
-  if (q.has("amap_key")) CONFIG.AMAP_KEY = q.get("amap_key");
-  if (q.has("amap_sec")) CONFIG.AMAP_SECURITY_CODE = q.get("amap_sec");
-  if (q.has("gist_raw")) CONFIG.GIST_RAW_URL = q.get("gist_raw");
-  if (q.has("gist_api")) CONFIG.GIST_API_URL = q.get("gist_api");
-  if (q.has("pw_hash")) CONFIG.PASSWORD_HASH = q.get("pw_hash");
-  if (q.has("poll")) CONFIG.POLL_MS = parseInt(q.get("poll"), 10) || CONFIG.POLL_MS;
+  var stored = loadCfg();
+
+  function pick(urlKey, storeKey, def) {
+    var v = q.get(urlKey);
+    if (v != null && v.trim() !== "") return v.trim();
+    if (stored[storeKey]) return stored[storeKey];
+    return def;
+  }
+
+  CONFIG.AMAP_KEY = pick("amap_key", "amap_key", CONFIG.AMAP_KEY);
+  CONFIG.AMAP_SECURITY_CODE = pick("amap_sec", "amap_sec", CONFIG.AMAP_SECURITY_CODE);
+  CONFIG.GIST_RAW_URL = pick("gist_raw", "gist_raw", CONFIG.GIST_RAW_URL);
+  CONFIG.GIST_API_URL = pick("gist_api", "gist_api", CONFIG.GIST_API_URL);
+
+  var pw = q.get("pw_hash");
+  if (pw != null && pw.trim() !== "") {
+    CONFIG.PASSWORD_HASH = pw.trim();
+    stored.pw_hash = CONFIG.PASSWORD_HASH;
+    saveCfg(stored);                       // 记住 APP 下发的锁，浏览器再开也生效
+  } else if (stored.pw_hash) {
+    CONFIG.PASSWORD_HASH = stored.pw_hash; // 空参数不能解锁
+  }
+
+  var poll = q.get("poll");
+  if (poll) CONFIG.POLL_MS = parseInt(poll, 10) || CONFIG.POLL_MS;
   // 让面板轮询输入框同步 URL 注入的间隔（否则 input 的 HTML 默认值优先）
   var el = document.getElementById("pollMs");
-  if (el && q.has("poll")) el.value = CONFIG.POLL_MS;
+  if (el && poll) el.value = CONFIG.POLL_MS;
 })();
 
 /* ---------------- 密码锁 ---------------- */
@@ -297,6 +371,8 @@ document.getElementById("unlock").addEventListener("click", async function () {
     sessionStorage.setItem("opsec_unlocked", "1");
     lockEl.classList.add("hide");
     startPolling();
+    // 解锁后才初始化本地库（旧版漏了这一步，导致解锁瞬间的点不入库）
+    if (!db) openDB().then(autoPrune);
   } else {
     var err = document.getElementById("pwErr");
     lockEl.classList.remove("shake"); void lockEl.offsetWidth; lockEl.classList.add("shake");
@@ -305,6 +381,42 @@ document.getElementById("unlock").addEventListener("click", async function () {
 });
 document.getElementById("pw").addEventListener("keydown", function(e){
   if (e.key === "Enter") document.getElementById("unlock").click();
+});
+
+/* ---------------- 配置弹窗（首次打开 / 面板「配置」按钮） ----------------
+ * 直链、API、密码都只写 localStorage，不进页面源码：
+ * 页面部署在公开 Pages 上，源码等于对所有人公开。 */
+var cfgBox = document.getElementById("cfgBox");
+
+function openCfg() {
+  document.getElementById("cfgRaw").value = splitUrls(CONFIG.GIST_RAW_URL).join("\n");
+  document.getElementById("cfgKey").value = CONFIG.AMAP_KEY || "";
+  document.getElementById("cfgSec").value = CONFIG.AMAP_SECURITY_CODE || "";
+  document.getElementById("cfgApi").value = CONFIG.GIST_API_URL || "";
+  document.getElementById("cfgPw").value = "";
+  document.getElementById("cfgErr").textContent = "";
+  cfgBox.classList.remove("hide");
+}
+
+document.getElementById("btnCfg").addEventListener("click", openCfg);
+document.getElementById("cfgCancel").addEventListener("click", function () {
+  cfgBox.classList.add("hide");
+});
+document.getElementById("cfgSave").addEventListener("click", async function () {
+  var errEl = document.getElementById("cfgErr");
+  var raw = splitUrls(document.getElementById("cfgRaw").value);
+  if (!raw.length) { errEl.textContent = "请至少填一条 Gist Raw 直链"; return; }
+  var bad = raw.filter(function (u) { return !/^https:\/\//i.test(u); });
+  if (bad.length) { errEl.textContent = "直链必须以 https:// 开头"; return; }
+  var cfg = loadCfg();
+  cfg.gist_raw = raw.join("|");
+  cfg.gist_api = document.getElementById("cfgApi").value.trim();
+  cfg.amap_key = document.getElementById("cfgKey").value.trim();
+  cfg.amap_sec = document.getElementById("cfgSec").value.trim();
+  var pw = document.getElementById("cfgPw").value;
+  if (pw) cfg.pw_hash = await sha256hex(pw);
+  saveCfg(cfg);
+  location.reload();
 });
 
 /* ---------------- 面板折叠（隐藏/弹出实时位置信息） ---------------- */
@@ -351,11 +463,11 @@ if (CONFIG.AMAP_KEY) {
   api.src = "https://webapi.amap.com/maps?v=2.0&key=" + encodeURIComponent(CONFIG.AMAP_KEY);
   api.onload = initMap;
   api.onerror = function () {
-    setStatusText("高德地图加载失败：检查 Key / 网络（如未申请 Key 请阅读 docs/02 教程）");
+    setStatusText("高德地图加载失败：检查 Key / 安全密钥 / 网络（见 docs/02）");
   };
   document.head.appendChild(api);
 } else {
-  setStatusText("未配置高德 Key，请阅读 docs/02 教程申请后填入 CONFIG.AMAP_KEY");
+  setStatusText("未配置高德 Key，点面板「配置（直链 / 密码）」填入后刷新");
 }
 
 function initMap() {
@@ -410,6 +522,49 @@ function refreshMarker(d) {
   if (d.marker) d.marker.setContent(pinHtml(d));
 }
 
+/* ============================================================
+ * 坐标系纠偏：WGS-84（Android GPS 原始坐标）→ GCJ-02（高德底图）
+ * ------------------------------------------------------------
+ * 孩子端上报的是 LocationManager 原始经纬度（WGS-84），而高德瓦片和
+ * 逆地理编码都基于 GCJ-02。不做转换，国内点位会整体偏移约 200~600 米，
+ * 位置、轨迹、停留圈、地名全部跟着偏。
+ * 统一在「入库前」转换：实时点、云端历史点、旧库迁移共用同一函数，
+ * 保证地图上显示的就是高德坐标系下的真实位置。
+ * ============================================================ */
+var GCJ_A = 6378245.0;
+var GCJ_EE = 0.00669342162296594323;
+
+function outOfChina(lat, lon) {
+  return lon < 72.004 || lon > 137.8347 || lat < 0.8293 || lat > 55.8271;
+}
+function gcjTransformLat(x, y) {
+  var r = -100 + 2 * x + 3 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x));
+  r += (20 * Math.sin(6 * x * Math.PI) + 20 * Math.sin(2 * x * Math.PI)) * 2 / 3;
+  r += (20 * Math.sin(y * Math.PI) + 40 * Math.sin(y / 3 * Math.PI)) * 2 / 3;
+  r += (160 * Math.sin(y / 12 * Math.PI) + 320 * Math.sin(y * Math.PI / 30)) * 2 / 3;
+  return r;
+}
+function gcjTransformLon(x, y) {
+  var r = 300 + x + 2 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x));
+  r += (20 * Math.sin(6 * x * Math.PI) + 20 * Math.sin(2 * x * Math.PI)) * 2 / 3;
+  r += (20 * Math.sin(x * Math.PI) + 40 * Math.sin(x / 3 * Math.PI)) * 2 / 3;
+  r += (150 * Math.sin(x / 12 * Math.PI) + 300 * Math.sin(x / 30 * Math.PI)) * 2 / 3;
+  return r;
+}
+/** WGS-84 → GCJ-02，返回 [lat, lon]；境外坐标原样返回 */
+function wgs84ToGcj02(lat, lon) {
+  if (!isFinite(lat) || !isFinite(lon) || outOfChina(lat, lon)) return [lat, lon];
+  var dLat = gcjTransformLat(lon - 105, lat - 35);
+  var dLon = gcjTransformLon(lon - 105, lat - 35);
+  var radLat = lat / 180 * Math.PI;
+  var magic = Math.sin(radLat);
+  magic = 1 - GCJ_EE * magic * magic;
+  var sqrtMagic = Math.sqrt(magic);
+  dLat = (dLat * 180) / ((GCJ_A * (1 - GCJ_EE)) / (magic * sqrtMagic) * Math.PI);
+  dLon = (dLon * 180) / (GCJ_A / sqrtMagic * Math.cos(radLat) * Math.PI);
+  return [lat + dLat, lon + dLon];
+}
+
 /* ---------------- 数据轮询（逐设备直链 → 失败走 API 兜底） ----------------
  * 注意：gist.githubusercontent.com 的边缘 CDN 对 raw 响应有 ~5min 缓存，
  * fetch 的 cache:"no-store" 只能绕过浏览器 HTTP 缓存、绕不过 CDN；
@@ -451,7 +606,8 @@ function syncCloudHistory() {
           arr.forEach(function (p) {
             var ts = +p.timestamp;
             if (!isFinite(ts) || !isFinite(+p.lat) || !isFinite(+p.lon)) return;
-            upsertPoint(devKeyOf(p, u, i), ts, +p.lat, +p.lon,
+            var g = wgs84ToGcj02(+p.lat, +p.lon);   // 云端点同样是 WGS-84
+            upsertPoint(devKeyOf(p, u, i), ts, g[0], g[1],
               p.alt, p.accuracy, p.speed, p.status, p.t, p.stay);
           });
         });
@@ -461,8 +617,7 @@ function syncCloudHistory() {
 }
 
 function rawUrls() {
-  return (CONFIG.GIST_RAW_URL || "").split("|").map(function (s) { return s.trim(); })
-    .filter(function (s) { return s.length > 0; });
+  return splitUrls(CONFIG.GIST_RAW_URL);
 }
 
 function fileNameOf(url) {
@@ -476,18 +631,33 @@ function fetchAll() {
   urls.forEach(function (u, i) { fetchOne(u, i); });
 }
 
+/* API 兜底冷却：raw 直链失败时不按 10s 轮询狂打 api.github.com——
+ * 匿名 API 限额 60 次/小时，几分钟就会 403，反而把设备误判成离线。 */
+var apiCooldown = {};            // rawUrl → 冷却截止时间戳
+
 function fetchOne(url, idx) {
   fetch(bust(url), { cache: "no-store" })
     .then(function (r) {
       if (!r.ok) throw new Error("raw " + r.status);
       return r.json();
     })
-    .catch(function () {   // 兜底走 GitHub API（公开 gist 免鉴权）
+    .catch(function (err) {
+      // 4xx 说明文件不存在/无权限，走 API 结果一样，不浪费配额
+      if (/^raw 4/.test(err.message)) throw err;
+      var now = Date.now();
+      if (!CONFIG.GIST_API_URL) throw err;
+      if (apiCooldown[url] && now < apiCooldown[url]) throw err;
       return fetch(CONFIG.GIST_API_URL, { cache: "no-store" })
-        .then(function (r) { if (!r.ok) throw new Error("api " + r.status); return r.json(); })
+        .then(function (r) {
+          // 限流/被拒：冷却 10 分钟再试
+          if (r.status === 403 || r.status === 429) apiCooldown[url] = now + 10 * 60000;
+          if (!r.ok) throw new Error("api " + r.status);
+          return r.json();
+        })
         .then(function (j) {
           var f = j.files && j.files[fileNameOf(url)];
           if (!f || !f.content) throw new Error("no " + fileNameOf(url));
+          apiCooldown[url] = Date.now() + 2 * 60000;   // 成功也降频，避免持续消耗配额
           return JSON.parse(f.content);
         });
     })
@@ -506,6 +676,10 @@ function devKeyOf(p, url, idx) {
 function render(p, url, idx) {
   var lat = +p.lat, lon = +p.lon, ts = +p.timestamp;
   if (!isFinite(lat) || !isFinite(lon)) throw new Error("bad data");
+  // 原始 GPS（WGS-84）→ 高德坐标系（GCJ-02），面板/轨迹/导出统一用纠偏后的值
+  var g = wgs84ToGcj02(lat, lon);
+  lat = g[0]; lon = g[1];
+  p.lat = lat; p.lon = lon;
 
   var key = devKeyOf(p, url, idx);
   var pins = loadPins();
@@ -815,34 +989,67 @@ if (unlocked && map) startPolling();
  * 会被后续覆盖丢失，本地无对应历史。本端只能落库每次成功拉到的点。
  * ============================================================ */
 var DB_NAME = "opsec_tracks";
-var DB_VER = 1;
+var DB_VER = 2;                  // v2：旧库点位由 WGS-84 一次性纠偏为 GCJ-02
 var db = null;
+var dbOpening = null;
 
 function openDB() {
   if (db) return Promise.resolve(db);
+  if (dbOpening) return dbOpening;        // 并发调用共用一个打开流程
   if (!("indexedDB" in window)) { console.warn("IDB not supported"); return Promise.resolve(null); }
-  return new Promise(function (resolve) {
+  dbOpening = new Promise(function (resolve) {
     var req = indexedDB.open(DB_NAME, DB_VER);
     req.onupgradeneeded = function (e) {
       var d = e.target.result;
+      var tx = e.target.transaction;
       if (!d.objectStoreNames.contains("points")) {
         var os = d.createObjectStore("points", { keyPath: ["dev", "ts"] });
         os.createIndex("dev", "dev", { unique: false });
         os.createIndex("ts", "ts", { unique: false });
         os.createIndex("dev_ts", ["dev", "ts"], { unique: true });
+        return;
+      }
+      if (e.oldVersion < 2) {
+        // 旧库里的点全是未纠偏的 WGS-84，就地转换一次，避免老轨迹继续偏移
+        try {
+          var cur = tx.objectStore("points").openCursor();
+          cur.onsuccess = function (ev) {
+            var c = ev.target.result;
+            if (!c) return;
+            var v = c.value;
+            var g = wgs84ToGcj02(+v.lat, +v.lon);
+            v.lat = g[0]; v.lon = g[1];
+            c.update(v);
+            c.continue();
+          };
+        } catch (err) { /* 迁移失败不阻塞打开 */ }
       }
     };
-    req.onsuccess = function (e) { db = e.target.result; resolve(db); };
-    req.onerror = function (e) { console.warn("IDB open failed", e.target.error); resolve(null); };
+    req.onsuccess = function (e) {
+      db = e.target.result;
+      db.onversionchange = function () { try { db.close(); } catch (err) {} db = null; };
+      dbOpening = null;
+      resolve(db);
+    };
+    req.onerror = function (e) {
+      console.warn("IDB open failed", e.target.error);
+      dbOpening = null;
+      resolve(null);
+    };
   });
+  return dbOpening;
 }
 
 /** UPSERT 一个点位（重复 ts 自动覆盖，达到去重）
- *  t: m=移动 a=到达 l=离开 s=停留心跳（孩子端停留压缩标记，缺省视为 m）*/
-function upsertPoint(dev, ts, lat, lon, alt, acc, speed, status, t, stay) {
-  if (!db || !dev || !ts) return;
+ *  t: m=移动 a=到达 l=离开 s=停留心跳（孩子端停留压缩标记，缺省视为 m）
+ *  注意：入参坐标必须已是 GCJ-02（调用方负责纠偏）。 */
+async function upsertPoint(dev, ts, lat, lon, alt, acc, speed, status, t, stay) {
+  if (!dev || !ts) return;
+  // 等库打开再写：旧版在 db 为 null 时直接 return，冷启动首批实时点会静默丢失
+  var d = await openDB();
+  if (!d) return;
   try {
-    var tx = db.transaction("points", "readwrite");
+    var tx = d.transaction("points", "readwrite");
     tx.objectStore("points").put({
       dev: dev, ts: +ts, lat: +lat, lon: +lon,
       alt: +alt || 0, acc: +acc || 0, speed: +speed || 0, status: status || "",
@@ -853,11 +1060,12 @@ function upsertPoint(dev, ts, lat, lon, alt, acc, speed, status, t, stay) {
 }
 
 /** 按设备 + 时间范围查询所有点（按时间升序） */
-function queryPoints(dev, fromTs, toTs) {
-  if (!db) return Promise.resolve([]);
+async function queryPoints(dev, fromTs, toTs) {
+  var d = await openDB();
+  if (!d) return [];
   return new Promise(function (resolve) {
     try {
-      var tx = db.transaction("points", "readonly");
+      var tx = d.transaction("points", "readonly");
       var idx = tx.objectStore("points").index("dev_ts");
       var range = IDBKeyRange.bound([dev, +fromTs], [dev, +toTs]);
       var req = idx.getAll(range);
@@ -868,11 +1076,12 @@ function queryPoints(dev, fromTs, toTs) {
 }
 
 /** 删除 ts < beforeTs 的所有点，返回删除数 */
-function pruneOld(beforeTs) {
-  if (!db) return Promise.resolve(0);
+async function pruneOld(beforeTs) {
+  var d = await openDB();
+  if (!d) return 0;
   return new Promise(function (resolve) {
     try {
-      var tx = db.transaction("points", "readwrite");
+      var tx = d.transaction("points", "readwrite");
       var idx = tx.objectStore("points").index("ts");
       var req = idx.openCursor(IDBKeyRange.upperBound(+beforeTs));
       var n = 0;
@@ -890,6 +1099,7 @@ function pruneOld(beforeTs) {
  * 历史轨迹查询 / 播放 / 自动清理
  * ============================================================ */
 var histMode = false;            // true = 历史视图，跳过实时地图更新但持续入库
+var histPushed = false;          // 是否已压入一条浏览器历史（用于返回键先退历史模式）
 var histTrail = null;            // 历史轨迹 Polyline（橙色，区别于实时蓝色）
 var histGapTrail = null;         // 数据缺失段 Polyline（灰色虚线）
 var histMarker = null;           // 历史播放头 marker
@@ -924,7 +1134,7 @@ function histInit() {
   document.getElementById("histShowStay").addEventListener("change", function () {
     if (histMode && selKey) queryHistory();
   });
-  document.getElementById("histLive").addEventListener("click", exitHistMode);
+  document.getElementById("histLive").addEventListener("click", function () { exitHistMode(false); });
   document.getElementById("histGpx").addEventListener("click", function () { exportHist("gpx"); });
   document.getElementById("histCsv").addEventListener("click", function () { exportHist("csv"); });
   document.getElementById("histPlay").addEventListener("click", togglePlay);
@@ -993,6 +1203,8 @@ async function queryHistory() {
 function enterHistMode() {
   if (histMode) return;
   histMode = true;
+  // 压一条浏览器历史：APP 返回键 / 浏览器后退会先退出历史模式，而不是直接退出页面
+  try { history.pushState({ opsecHist: 1 }, ""); histPushed = true; } catch (e) { histPushed = false; }
   // 隐藏实时 marker 和 trail，避免覆盖历史视图
   for (var k in devices) {
     if (devices[k].marker) devices[k].marker.setMap(null);
@@ -1024,9 +1236,16 @@ function clearHistOverlays() {
   histOverlays = [];
 }
 
-function exitHistMode() {
+function exitHistMode(fromPop) {
   if (!histMode) return;
+  // 由按钮触发且栈里有我们压的记录 → 先回退历史，让 popstate 统一做清理
+  if (!fromPop && histPushed) {
+    histPushed = false;
+    try { history.back(); } catch (e) {}
+    return;
+  }
   histMode = false;
+  histPushed = false;
   stopPlay();
   if (histTrail) { histTrail.setMap(null); histTrail = null; }
   if (histGapTrail) { histGapTrail.setMap(null); histGapTrail = null; }
@@ -1044,6 +1263,11 @@ function exitHistMode() {
   }
   setHistMeta("已返回实时模式");
 }
+
+/* 返回键 / 浏览器后退：历史模式下先退出历史模式，而不是直接退页面 */
+window.addEventListener("popstate", function () {
+  if (histMode) exitHistMode(true);
+});
 
 function drawHistTrail() {
   if (!histTrail) return;
@@ -1291,6 +1515,14 @@ function exportHist(kind) {
       esc(selKey) + '</name><trkseg>\n' + pts + '\n</trkseg></trk></gpx>';
     mime = "application/gpx+xml";
   }
+  // 家长端 APP 的 WebView 不处理 blob: 下载（点了没反应），走原生桥存到「下载」目录
+  if (window.NativeBridge && typeof window.NativeBridge.saveFile === "function") {
+    try {
+      window.NativeBridge.saveFile(fname, mime, content);
+      setHistMeta("已保存：<b>" + esc(fname) + "</b>（手机「下载」目录）");
+      return;
+    } catch (e) { /* 桥不可用则退回浏览器下载 */ }
+  }
   var blob = new Blob([content], { type: mime });
   var a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
@@ -1312,6 +1544,12 @@ async function autoPrune() {
 histInit();
 // 解锁后异步初始化 DB + 自动清理（不解锁也需要查询/清空，但未解锁时不会触发）
 if (unlocked) { openDB().then(autoPrune); }
+
+// 缺直链或缺高德 Key（浏览器直接打开且没配过）→ 弹配置框，别让人对着空白地图猜
+if (!splitUrls(CONFIG.GIST_RAW_URL).length || !CONFIG.AMAP_KEY) {
+  lockEl.classList.add("hide");
+  openCfg();
+}
 
 /* ---------------- PWA：注册 Service Worker（需 HTTPS/GitHub Pages） ---------------- */
 if ("serviceWorker" in navigator) {
